@@ -1,0 +1,31 @@
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: dockers/Dockerfile.app
+    profiles: ["app", "all"]
+    env_file:
+      - .env.docker
+    volumes:
+      - ..:/apps/learn_MCPs
+    working_dir: /apps/learn_MCPs
+    stdin_open: true
+    tty: true
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["ollama", "all"]
+    volumes:
+      - ollama_data:/root/.ollama
+
+  langfuse:
+    image: langfuse/langfuse:latest
+    profiles: ["langfuse", "all"]
+    environment:
+      - HOSTNAME=0.0.0.0
+      - PORT=3000
+    ports:
+      - "3000:3000"
+
+volumes:
+  ollama_data:
