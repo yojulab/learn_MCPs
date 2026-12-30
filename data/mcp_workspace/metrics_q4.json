@@ -1,0 +1,10 @@
+{
+  "quarter": "2026-Q4",
+  "revenue_krw_billion": 124.5,
+  "yoy_growth_pct": 18.2,
+  "mcp_tool_calls": 48210,
+  "p95_latency_ms": 142.0,
+  "idempotency_dedup_hits": 612,
+  "traversal_blocks": 37,
+  "judge_cohens_kappa": 0.86
+}

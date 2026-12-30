@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 import time
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Iterator
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from shared.env_config import measure_latency, print_report, seed_everything
+from shared.lecture_data import load_eval_pairs, save_output_jsonl
 
 
 def deterministic_hex_id(seed_key: str, length: int = 32) -> str:
@@ -102,15 +109,9 @@ def cohens_kappa(labels_a: list[str], labels_b: list[str]) -> float:
 
 
 def run_expert() -> dict[str, Any]:
-    """Run debiased LLM-as-a-Judge evaluation with Cohen's Kappa inside an OTel trace."""
+    """Run debiased LLM-as-a-Judge on all 20 eval pairs inside an OTel/Langfuse v4 trace."""
     seed_everything(42)
-    samples = [
-        ("예시와 근거 수치 검증 후 2단계 실행 권장.", "좋습니다.", "A"),
-        ("짧음", "근거와 예시 검증을 거쳐 단계 적용 권장.", "B"),
-        ("근거 예시 적용", "근거 예시 적용", "tie"),
-        ("수치 검증 완료, 다음 단계 실행.", "검토 필요.", "A"),
-        ("추가 확인", "수치 근거 검증 후 단계별 적용 권장.", "B"),
-    ]
+    pairs = load_eval_pairs()
 
     tracer = MiniOTelTracer(trace_seed="eval-run-2026-ch04")
     judge_labels: list[str] = []
@@ -118,9 +119,10 @@ def run_expert() -> dict[str, Any]:
     inconsistent_count = 0
 
     with measure_latency("judge_and_trace") as timer:
-        with tracer.span("eval_batch", {"num_samples": len(samples)}):
-            for idx, (ra, rb, human) in enumerate(samples, start=1):
-                with tracer.span(f"judge_sample_{idx}", {"human_label": human}) as sp:
+        with tracer.span("eval_batch", {"num_samples": len(pairs), "schema": "langfuse-v4-otel"}):
+            for idx, row in enumerate(pairs, start=1):
+                ra, rb, human = row["response_a"], row["response_b"], row["human_label"]
+                with tracer.span(f"judge_sample_{idx:02d}", {"pair_id": row["id"], "human_label": human}) as sp:
                     out = judge_pair_debiased(ra, rb, position_bias=0.08)
                     sp.attributes["final_verdict"] = out["final_verdict"]
                     sp.attributes["swap_inconsistent"] = out["swap_inconsistent"]
@@ -131,16 +133,18 @@ def run_expert() -> dict[str, Any]:
     kappa = cohens_kappa(judge_labels, human_labels)
     unique_trace_ids = {s.trace_id for s in tracer.spans}
     child_spans = [s for s in tracer.spans if s.parent_span_id is not None]
+    out_path = save_output_jsonl("ch04_traces.jsonl", [asdict(s) for s in tracer.spans])
+
     return {
+        "dataset_size": len(pairs),
         "trace_id": tracer.trace_id,
         "trace_id_len": len(tracer.trace_id),
         "single_trace_propagated": len(unique_trace_ids) == 1,
         "total_spans": len(tracer.spans),
         "child_spans_linked": len(child_spans),
-        "judge_labels": judge_labels,
-        "human_labels": human_labels,
         "swap_inconsistent_count": inconsistent_count,
         "cohens_kappa": kappa,
+        "output_file": str(out_path.relative_to(_REPO_ROOT)),
         "elapsed_ms": timer["elapsed_ms"],
     }
 

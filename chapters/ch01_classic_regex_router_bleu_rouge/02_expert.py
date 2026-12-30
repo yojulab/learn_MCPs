@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from collections import Counter
 from typing import Any
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from shared.env_config import measure_latency, print_report, seed_everything
+from shared.lecture_data import load_eval_pairs, save_output_json
 
 
 def _ngrams(tokens: list[str], n: int) -> Counter[tuple[str, ...]]:
@@ -66,22 +73,23 @@ def compute_perplexity(token_probs: list[float]) -> float:
     return round(math.exp(avg_nll), 4)
 
 
-def regex_router_eval() -> dict[str, Any]:
-    """Evaluate single-match regex router against multi-intent compound queries."""
+def regex_router_eval(pairs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Evaluate single-match regex router against all eval pairs (incl. compound queries)."""
     rules = [
         ("weather", r"날씨|기온"),
         ("calendar", r"일정|회의|캘린더"),
         ("fx", r"환율|달러"),
-    ]
-    cases = [
-        ("오늘 서울 날씨 알려줘", {"weather"}),
-        ("내일 회의 일정 조회해줘", {"calendar"}),
-        ("서울 날씨 알려주고 내일 일정도 확인해줘", {"weather", "calendar"}),
-        ("달러 환율 확인 후 오늘 회의 일정 변경해줘", {"fx", "calendar"}),
+        ("policy", r"정책|규정"),
+        ("metrics", r"지표|매출"),
+        ("mcp", r"MCP|JSON-RPC"),
+        ("eval", r"평가|Kappa|Langfuse|Position-Swap"),
+        ("tools", r"도구|멱등성"),
     ]
     exact_intent_hits = 0
     details = []
-    for query, expected in cases:
+    for row in pairs:
+        query = row["query"]
+        expected = set(row["expected_intents"])
         predicted = "fallback"
         for name, pattern in rules:
             if re.search(pattern, query):
@@ -89,44 +97,91 @@ def regex_router_eval() -> dict[str, Any]:
                 break
         ok = {predicted} == expected
         exact_intent_hits += int(ok)
-        details.append({"query": query, "expected": sorted(expected), "predicted": [predicted], "ok": ok})
+        details.append(
+            {
+                "id": row["id"],
+                "query": query,
+                "expected": sorted(expected),
+                "predicted": [predicted],
+                "is_compound": bool(row["is_compound"]),
+                "ok": ok,
+            }
+        )
     return {
-        "exact_match_rate": round(exact_intent_hits / len(cases), 4),
-        "compound_failures": sum(1 for d in details if len(d["expected"]) > 1 and not d["ok"]),
+        "total_queries": len(pairs),
+        "exact_match_rate": round(exact_intent_hits / max(len(pairs), 1), 4),
+        "compound_total": sum(1 for d in details if d["is_compound"]),
+        "compound_failures": sum(1 for d in details if d["is_compound"] and not d["ok"]),
         "details": details,
     }
 
 
 def run_expert() -> dict[str, Any]:
-    """Run compound query failure analysis and lexical metric blind-spot benchmark."""
+    """Run compound query failure analysis and lexical metric blind-spot benchmark on disk dataset."""
     seed_everything(42)
+    pairs = load_eval_pairs()
     with measure_latency("classic_eval") as timer:
-        router = regex_router_eval()
-        reference = "서울은 오늘 오전부터 맑고 낮 기온이 따뜻할 예정입니다"
-        exact = reference
-        paraphrase = "금일 수도 하늘이 화창하며 한낮에는 포근한 기온을 보입니다"
-        short_cand = "서울은 맑고"
+        router = regex_router_eval(pairs)
+        bleu_exact_scores = []
+        bleu_para_scores = []
+        bleu_short_bps = []
+        rouge_exact_scores = []
+        rouge_para_scores = []
+        ppl_conf_scores = []
+        ppl_unc_scores = []
+        per_item = []
+        for row in pairs:
+            ref = row["reference"]
+            b_ex = compute_bleu4(ref, ref)
+            b_pa = compute_bleu4(ref, row["paraphrase"])
+            b_sh = compute_bleu4(ref, row["short_candidate"])
+            r_ex = compute_rouge_l(ref, ref)
+            r_pa = compute_rouge_l(ref, row["paraphrase"])
+            p_c = compute_perplexity(row["token_probs_confident"])
+            p_u = compute_perplexity(row["token_probs_uncertain"])
+            bleu_exact_scores.append(b_ex["bleu4"])
+            bleu_para_scores.append(b_pa["bleu4"])
+            bleu_short_bps.append(b_sh["bp"])
+            rouge_exact_scores.append(r_ex)
+            rouge_para_scores.append(r_pa)
+            ppl_conf_scores.append(p_c)
+            ppl_unc_scores.append(p_u)
+            per_item.append(
+                {
+                    "id": row["id"],
+                    "bleu4_exact": b_ex["bleu4"],
+                    "bleu4_paraphrase": b_pa["bleu4"],
+                    "bleu4_short_bp": b_sh["bp"],
+                    "rouge_l_paraphrase": r_pa,
+                }
+            )
 
-        bleu_exact = compute_bleu4(reference, exact)
-        bleu_para = compute_bleu4(reference, paraphrase)
-        bleu_short = compute_bleu4(reference, short_cand)
-        rouge_exact = compute_rouge_l(reference, exact)
-        rouge_para = compute_rouge_l(reference, paraphrase)
-        ppl_confident = compute_perplexity([0.85, 0.90, 0.88, 0.92])
-        ppl_uncertain = compute_perplexity([0.15, 0.22, 0.18, 0.25])
+    n = max(len(pairs), 1)
+    bleu4_exact = round(sum(bleu_exact_scores) / n, 4)
+    bleu4_para = round(sum(bleu_para_scores) / n, 4)
+    bleu4_short_bp = round(sum(bleu_short_bps) / n, 4)
+    rouge_exact = round(sum(rouge_exact_scores) / n, 4)
+    rouge_para = round(sum(rouge_para_scores) / n, 4)
+    ppl_conf = round(sum(ppl_conf_scores) / n, 4)
+    ppl_unc = round(sum(ppl_unc_scores) / n, 4)
 
-    return {
+    result = {
+        "dataset_size": len(pairs),
         "router": router,
-        "bleu4_exact": bleu_exact["bleu4"],
-        "bleu4_paraphrase": bleu_para["bleu4"],
-        "bleu4_short_bp": bleu_short["bp"],
+        "bleu4_exact": bleu4_exact,
+        "bleu4_paraphrase": bleu4_para,
+        "bleu4_short_bp": bleu4_short_bp,
         "rouge_l_exact": rouge_exact,
         "rouge_l_paraphrase": rouge_para,
         "paraphrase_blind_spot_gap": round(rouge_exact - rouge_para, 4),
-        "perplexity_confident": ppl_confident,
-        "perplexity_uncertain": ppl_uncertain,
+        "perplexity_confident": ppl_conf,
+        "perplexity_uncertain": ppl_unc,
+        "sample_metrics": per_item[:5],
         "elapsed_ms": timer["elapsed_ms"],
     }
+    out_path = save_output_json("ch01_classic_eval.json", result)
+    result["output_file"] = str(out_path.relative_to(_REPO_ROOT))
+    return result
 
 
 if __name__ == "__main__":
